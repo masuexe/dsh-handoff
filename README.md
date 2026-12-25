@@ -2,8 +2,8 @@
 
 DSH handoff submits an agreed implementation plan to the existing DSH Web Host.
 DeepSeek implements the plan and tests the changes through the existing Magpie provider.
-The worker submits one result message to the original Codex thread after that thread becomes idle.
-Codex performs no model calls during the worker's wait.
+It supports both Codex (via native daemon callback / standalone queue) and Antigravity / AGY (via detached worker + native background command wake).
+Neither parent performs model calls during the worker's wait.
 
 The tool uses the local Codex daemon through its Unix WebSocket.
 It does not start another Codex server or use `codex exec resume`.
@@ -15,8 +15,8 @@ The same Host owns the task and its UI event stream, so the UI can show its actu
 ## Requirements
 
 - Linux or WSL with Python 3.10 or later and Node.js 22 or later.
-- Codex CLI with its local App Server daemon. Local tests used version 0.166.0.
-- A persistent DSH Web Host with the handoff host plugin and a Magpie provider.
+- Codex CLI with its local App Server daemon. Standalone delivery uses the native thread queue, tested with Codex CLI 0.179.0.
+- A persistent DSH Web Host (tested with 0.3.0-rc.3) with the handoff host plugin and a Magpie provider.
 - A configured DSH model with the requested reasoning effort.
 
 The Web Host validates the requested model and reasoning effort against its configured provider.
@@ -35,19 +35,21 @@ dsh plugin --profile web add "link:$PWD/host-plugin"
 
 The installer creates `.venv` and installs the pinned dependencies.
 It uses `uv` when available. Otherwise, it uses Python's `venv` and `pip` modules.
-It installs the command in `~/.local/bin` and the skill in `${CODEX_HOME:-$HOME/.codex}/skills/dsh-handoff`.
+It installs the command in `~/.local/bin`, the Codex skill in `${CODEX_HOME:-$HOME/.codex}/skills/dsh-handoff`, and the AGY skill in `${ANTIGRAVITY_CONFIG_HOME:-$HOME/.gemini/config}/skills/dsh-handoff`.
 Add `~/.local/bin` to `PATH` if necessary.
 Keep the checkout at its current path because the command refers to its virtual environment.
-Restart Codex if the skill does not appear in an existing session.
+Restart Codex or start a new AGY session if the skill does not appear immediately.
 The plugin must run in the same Web Host as the UI.
 If the existing Host does not load the new bundle, restart that Host when it has no active tasks.
 Do not install this plugin in a headless profile.
 
-Use `--bin-dir PATH` or `--codex-home PATH` to select other installation directories.
+Use `--bin-dir PATH`, `--codex-home PATH`, or `--agy-home PATH` to select other installation directories (`--skip-codex-skill` / `--skip-agy-skill` to omit either skill).
 Use `--skip-deps` to refresh an installation that already has its dependencies.
 Use the installer's `--host-socket PATH` to select a separately configured plugin instance for the installed command.
 
 ## Use
+
+### From Codex
 
 ```bash
 dsh-handoff probe
@@ -60,6 +62,18 @@ Use `--effort high` when the task requires more reasoning.
 The workspace must match the parent Codex thread directory.
 The command reads the parent ID from `CODEX_THREAD_ID`.
 Use `--parent-thread UUID` to specify it explicitly.
+
+### From Antigravity (AGY)
+
+```bash
+dsh-handoff probe --client agy
+dsh-handoff submit --client agy --wake --plan /absolute/plan.md --cwd /absolute/workspace --new-session
+```
+
+When run from AGY's `run_command` with `WaitMsBeforeAsync=500` and `IsDaemon=false`, `dsh-handoff` validates the DSH Web Host without touching Codex, launches a detached worker process, prints a one-line JSON submission receipt (`job_id`, `worker_pid`), and waits silently for the worker to exit.
+End the AGY turn right after the command backgrounds. When DSH finishes, the command prints `[DSH_HANDOFF_RESULT JOB_UUID]` and exits so AGY's native background-task notification wakes the conversation automatically.
+Cancelling the waiting command does not kill the detached worker or the DSH Web Host job; re-attach or collect it later with `dsh-handoff wait JOB_UUID`, `dsh-handoff status JOB_UUID`, or `dsh-handoff recover JOB_UUID --wake`.
+If `--client` is omitted, `auto` selects `codex` whenever `--parent-thread` or `CODEX_THREAD_ID` is set, and `agy` when `ANTIGRAVITY_AGENT=1` or `ANTIGRAVITY_CONVERSATION_ID` is present.
 
 The worker saves an independent copy of the plan and submits it through an owner-only local Unix socket.
 The plugin creates a normal Agent with a session-local model selection.
@@ -114,6 +128,12 @@ Web Host task events and restart records reside in `host-jobs/JOB_UUID` beside `
 Headless jobs retain their events in their own job directory.
 Job state and notification state are separate.
 A delivered notification means Codex accepted a new turn. It does not mean the review succeeded.
+For a thread loaded on the daemon, the worker waits for idle and starts a turn.
+When the daemon reports `notLoaded`, the worker uses `thread/queue/add` so an open
+`--no-daemon` terminal retains ownership. A closed terminal can consume it when reopened.
+The worker records `queued` immediately and checks for the matching client message ID for 30 seconds.
+Later, `status` also checks the five most recent turns for that receipt.
+A queued result is never submitted again. Do not manually resend it.
 
 ```bash
 dsh-handoff list

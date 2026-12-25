@@ -39,7 +39,7 @@ function fixture(t, options = {}) {
           finish() {
             emit({ type: 'assistant/message', data: { message: { content: [{ type: 'text',
               text: JSON.stringify({ status: 'completed', summary: 'done', tests: [] }) }] } } })
-            emit({ type: 'turn/end', data: { reason: { kind: options.reason ?? 'completed' } } })
+            emit({ type: 'turn/end', data: { reason: { kind: options.reason ?? 'completed', error: options.error } } })
             agent.status = 'idle'; settle()
           } }
         await request.setup({}, agent)
@@ -72,6 +72,7 @@ function fixture(t, options = {}) {
 test('a report after prose or a fence succeeds, but incomplete reports do not', () => {
   assert.equal(parseReport('Verification complete.\n\n{"status":"completed","tests":[]}').status, 'completed')
   assert.equal(parseReport('```json\n{"status":"blocked"}\n```').status, 'blocked')
+  assert.equal(parseReport('{"details":{"status":"completed"}'), undefined)
   assert.equal(parseReport('Text\n{"status":"completed"'), undefined)
   assert.equal(parseReport('{"status":"completed"} additional prose'), undefined)
 })
@@ -211,4 +212,56 @@ test('a second host cannot overwrite live task state', async t => {
   await assert.rejects(second.listen(), /Another handoff host/)
   const stored = JSON.parse(fs.readFileSync(f.host.file(f.request.id), 'utf8'))
   assert.notEqual(stored.status, 'interrupted')
+})
+
+test('reads paged DSH history without activating agents or exposing system reminders', async t => {
+  const { host, ctx, request } = fixture(t)
+  ctx.sessionController.list = async () => ({ items: [{ sessionId: 's', cwd: request.cwd }] })
+  const text = value => [{ type: 'text', text: value }]
+  const user = (seq, kind, value) => ({ event: { seq, type: 'user/message',
+    data: { source: { kind }, content: text(value) } } })
+  const reply = { event: { seq: 8, type: 'assistant/message',
+    data: { message: { content: [{ type: 'reasoning', text: 'hidden' }, ...text('answer')] } } } }
+  ctx.sessionController.events = async ({ address, beforeSeq, throughSeq }) => {
+    assert.deepEqual(address, { kind: 'session', sessionId: 's' })
+    if (beforeSeq === undefined) return { records: [user(7, 'time-context', 'secret'), reply], cursor: 8, hasMore: true }
+    assert.equal(beforeSeq, 7)
+    assert.equal(throughSeq, 8)
+    return { records: [user(1, 'user', 'older'), user(2, 'user', 'a'.repeat(1700)), user(3, 'user', 'last')],
+      cursor: 8, hasMore: false }
+  }
+  const info = await host.sessionInfo('s', request.cwd)
+  assert.deepEqual(info.recent_messages, [{ role: 'user', text: 'a'.repeat(1600) },
+    { role: 'user', text: 'last' }, { role: 'assistant', text: 'answer' }])
+  assert.equal(info.title, 'Stored title')
+  await assert.rejects(host.sessionInfo('s', os.tmpdir()), /not visible/)
+})
+
+test('waits for descendant work and captures the final report', async t => {
+  const { host, ctx, request } = fixture(t)
+  let waits = 0
+  ctx.get = key => key === 'subagents' ? { async waitForTreeWork() { return ++waits === 1 } } : undefined
+  await host.submit(request)
+  const result = await host.wait(request.id)
+  assert.equal(waits, 2)
+  assert.equal(result.status, 'completed')
+  assert.equal(parseReport('Working.{"status":"blocked"}').status, 'blocked')
+})
+
+test('preserves the original failure when a model turn errors', async t => {
+  const { host, request } = fixture(t, { reason: 'error', error: { message: 'invalid tool calls' } })
+  await host.submit(request)
+  const result = await host.wait(request.id)
+  assert.equal(result.status, 'failed')
+  assert.equal(result.error, 'invalid tool calls')
+})
+
+test('rejects truncated array reports, handles inline preamble JSON, and fails empty turn error messages', async t => {
+  assert.equal(parseReport('[{"status":"completed"}'), undefined)
+  assert.equal(parseReport('Checked {"a":1} ok.\n{"status":"completed"}')?.status, 'completed')
+  const { host, request } = fixture(t, { reason: 'error', error: { message: '' } })
+  await host.submit(request)
+  const result = await host.wait(request.id)
+  assert.equal(result.status, 'failed')
+  assert.match(result.error, /DSH turn ended: error/)
 })

@@ -10,11 +10,12 @@ const now = () => new Date().toISOString()
 
 export function parseReport(text) {
   // Accept a complete terminal JSON object after a short prose preamble or fence.
-  const candidates = [text, ...[...text.matchAll(/(?:^|\n)[ \t]*(?=\{)/g)]
-    .map(match => text.slice(match.index).trim().replace(/\s*```\s*$/, ''))]
-  for (const candidate of candidates) {
+  const body = text.trim().replace(/\s*```\s*$/, '')
+  for (const match of body.matchAll(/\{(?=\s*")/g)) {
+    const prefix = body.slice(0, match.index).trimEnd()
+    if (/[{\[:,]$/.test(prefix)) continue
     try {
-      const report = JSON.parse(candidate)
+      const report = JSON.parse(body.slice(match.index))
       if (report && !Array.isArray(report) && ['completed', 'blocked', 'failed'].includes(report.status)) return report
     } catch {}
   }
@@ -104,12 +105,29 @@ export class HandoffHost {
     const row = list.items.find(value => value.sessionId === id && value.origin !== 'subagent' &&
       value.cwd && path.resolve(value.cwd) === workspace)
     if (!row) throw new Error('The session is not visible in this workspace.')
-    const inspection = await this.ctx.sessionController.inspect(id)
-    const messages = inspection.events.filter(event => ['user/message', 'assistant/message'].includes(event.type))
-      .slice(-3).map(event => ({ role: event.type.split('/')[0], text: event.data.message.content
-        .filter(block => block.type === 'text').map(block => block.text).join('').slice(-1600) }))
+    const messages = []
+    const signal = new AbortController().signal
+    let throughSeq, beforeSeq
+    while (messages.length < 3) {
+      const page = await this.ctx.sessionController.events({
+        address: { kind: 'session', sessionId: id }, maxMessages: 16, throughSeq, beforeSeq,
+      }, signal)
+      throughSeq = page.cursor
+      for (const { event } of page.records.toReversed()) {
+        const user = event.type === 'user/message'
+        if (!user && event.type !== 'assistant/message') continue
+        if (user && event.data.source?.kind && event.data.source.kind !== 'user') continue
+        const content = user ? event.data.content : event.data.message.content
+        const text = content.filter(block => block.type === 'text').map(block => block.text).join('')
+        if (text) messages.unshift({ role: user ? 'user' : 'assistant', text: text.slice(-1600) })
+        if (messages.length === 3) break
+      }
+      const first = page.records[0]?.event.seq
+      if (!page.hasMore || !first || (beforeSeq !== undefined && first >= beforeSeq)) break
+      beforeSeq = first
+    }
     return { session_id: id, cwd: workspace, running: row.running,
-      title: row.projections?.values.title?.title ?? inspection.events.findLast(event => event.type === 'session/title')?.data.title ?? '',
+      title: row.projections?.values.title?.title ?? (await this.ctx.sessionQuery.readTitle(id))?.title ?? '',
       recent_messages: messages }
   }
 
@@ -205,18 +223,22 @@ export class HandoffHost {
         content: [{ type: 'text', text: request.prompt }] }, new AbortController().signal)
       if (job.session_mode === 'continue') await agent.runMaintenance(admit)
       else await admit()
+      const subagents = this.ctx.get('subagents')
       while (true) {
         await agent.whenIdle()
         const seq = agent.session.seq
-        const children = await this.ctx.get('subagents')?.waitForChildren(agent)
+        const children = await subagents?.waitForTreeWork(agent)
         if (!children && agent.status === 'idle' && agent.session.seq === seq) break
       }
       await this.ctx.sessions.flush(agent.session)
       const report = parseReport(text)
-      const status = !timedOut && reason?.kind === 'completed' &&
-        ['completed', 'blocked', 'failed'].includes(report?.status) ? report.status : 'failed'
-      this.finish(job, { status, text, report, reason,
-        ...(timedOut ? { error: 'The handoff task exceeded its time limit.' } : {}) })
+      let error
+      if (timedOut) error = 'The handoff task exceeded its time limit.'
+      else if (reason?.kind !== 'completed') error = reason?.error?.message || `DSH turn ended: ${reason?.kind ?? 'unknown'}`
+      else if (!report) error = 'DSH did not return a complete JSON result report.'
+      this.finish(job, { status: error ? 'failed' : report.status, text, report: error ? undefined : report, reason, error })
+    } catch (error) {
+      this.finish(job, { status: 'failed', text, reason, error: String(error) })
     } finally {
       clearTimeout(timer)
       stop()
@@ -243,7 +265,7 @@ export class HandoffHost {
   }
 
   async request(message) {
-    if (message.command === 'probe') return { protocol: 1, build: 3, instance: this.instance, pid: process.pid, backend: 'web-host' }
+    if (message.command === 'probe') return { protocol: 1, build: 4, instance: this.instance, pid: process.pid, backend: 'web-host' }
     if (message.command === 'sessions') return this.sessions(message.cwd, message.limit ?? 20)
     if (message.command === 'session-info') return this.sessionInfo(message.session_id, message.cwd)
     if (message.command === 'inspect') {
